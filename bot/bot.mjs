@@ -1,234 +1,297 @@
-// Live runner for the Garuda Equity Desk bot on predicted.gg (paper).
-// Node 22+ standard library only. The API key comes from the environment
-// and is never logged or written to disk.
+// Garuda Equity Desk — live paper-trading runner for predicted.gg.
 //
-// One cycle: read account + positions, pull 1-minute closes from Yahoo
-// Finance (predicted.gg serves no quotes), size long-only targets with the
-// pure strategy module, and place tagged market orders
-// (client_order_id = mf1.<commit8>.<n>) inside the NYSE session only.
-// State (order counter, peak equity, fill count) persists in a JSON file so
-// ONCE=1 cron cycles never reuse an order id or forget the drawdown peak.
-// Paper only: no deposit, no wallet, no real-money path anywhere in here.
-
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+// One cycle: check the NYSE session phase, read account + positions, pull
+// 1-minute closes, compute long-only capped target weights from the pure
+// strategy core, and place tagged market orders for anything outside the
+// rebalance band. Late in the session a fill-keeper tops the fill count up
+// to the 10-fill gate with tiny SPY round-trips; from 20:50 UTC everything
+// is flattened so the book never carries overnight gap risk into the
+// MPPM gamma=10 score. Paper only: no deposit, no wallet, no real funds.
+//
+// Env:
+//   CT_API_KEY        predicted.gg API key (required, never logged)
+//   RACE_COMMIT8      first 8 hex chars of the submitted commit (required);
+//                     every order is tagged mf1.<commit8>.<seq>
+//   ONCE=1            run a single cycle and exit (cron mode)
+//   DRY_RUN=1         log intended orders, place none (also runs when closed)
+//   PREDICTED_API_URL default https://api.predicted.gg
+//   BOT_STATE_FILE    default bot-state.json beside this file
+//   POLL_INTERVAL_SEC default 600
+import { readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   SYMBOLS,
+  sessionPhase,
   drawdownScale,
+  targetWeights,
+  rebalanceDeltaUsd,
   fillKeeperPairs,
   mppmGamma10,
-  rebalanceDeltaUsd,
-  sessionPhase,
-  targetWeights,
+  MIN_FILLS,
 } from "./strategy.mjs";
 
-const API = (process.env.PREDICTED_API_URL || process.env.CT_API_URL || "https://api.predicted.gg").replace(/\/+$/, "");
-const KEY = process.env.CT_API_KEY || "";
-const COMMIT8 = (process.env.RACE_COMMIT8 || "").toLowerCase();
-const ONCE = process.env.ONCE === "1";
-const DRY = process.env.DRY_RUN === "1";
-const POLL_SEC = Math.max(60, Number(process.env.POLL_INTERVAL_SEC || 600));
-const USER_AGENT = "garuda-equity-desk/1.0 (predicted-stocks-race-01)";
-const HERE = dirname(fileURLToPath(import.meta.url));
-const STATE_FILE = process.env.BOT_STATE_FILE || join(HERE, "bot-state.json");
+const USER_AGENT = "garuda-equity-desk/1.0 (make.fun predicted-stocks-race-01)";
+const here = dirname(fileURLToPath(import.meta.url));
+
+const apiKey = process.env.CT_API_KEY;
+const commit8 = process.env.RACE_COMMIT8;
+const apiUrl = (process.env.PREDICTED_API_URL || "https://api.predicted.gg")
+  .replace(/\/+$/, "");
+const stateFile = process.env.BOT_STATE_FILE || join(here, "bot-state.json");
+const pollSec = Math.max(30, Number(process.env.POLL_INTERVAL_SEC) || 600);
+const once = process.env.ONCE === "1";
+const dryRun = process.env.DRY_RUN === "1";
+
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
 
 function loadState() {
+  const fallback = { seq: 0, fills: 0, peakEquity: 0, dayKey: "", dayStartEquity: 0 };
   try {
-    if (existsSync(STATE_FILE)) return JSON.parse(readFileSync(STATE_FILE, "utf8"));
-  } catch { /* fall through to a fresh state */ }
-  return { seq: 0, fills: 0, peakEquity: 0, dayKey: null, dayStartEquity: null };
+    if (!existsSync(stateFile)) return fallback;
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+    return { ...fallback, ...parsed };
+  } catch {
+    return fallback;
+  }
 }
 
 function saveState(state) {
-  try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-  } catch (err) {
-    console.error(`state save failed: ${String(err).slice(0, 200)}`);
-  }
+  // Write-then-rename so a crash mid-write cannot corrupt the sequence.
+  const tmp = `${stateFile}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  renameSync(tmp, stateFile);
 }
 
-async function api(path, init = {}) {
-  const res = await fetch(`${API}${path}`, {
-    ...init,
-    signal: AbortSignal.timeout(15000),
+async function api(path, options = {}) {
+  const res = await fetch(`${apiUrl}${path}`, {
+    ...options,
     headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      authorization: `Bearer ${KEY}`,
-      "user-agent": USER_AGENT,
-      ...(init.headers || {}),
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      // predicted.gg 403s requests without a User-Agent.
+      "User-Agent": USER_AGENT,
+      ...(options.headers || {}),
     },
+    signal: AbortSignal.timeout(30000),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${text.slice(0, 300)}`);
-  return JSON.parse(text);
-}
-
-// Yahoo Finance 1-minute chart closes for a US equity/ETF symbol.
-async function yahooCloses(symbol) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1m&range=1d`;
-  const res = await fetch(url, {
-    headers: { accept: "application/json", "user-agent": USER_AGENT },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) throw new Error(`yahoo ${res.status} for ${symbol}`);
-  const doc = await res.json();
-  const closes = doc?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
-  return closes.map(Number).filter((n) => Number.isFinite(n) && n > 0);
-}
-
-async function closesFor(symbol, position) {
-  try {
-    const closes = await yahooCloses(symbol);
-    if (closes.length >= 22) return closes;
-  } catch { /* fall back to the venue mark below */ }
-  const mark = Number(position?.mark_price ?? position?.markPrice ?? 0);
-  return mark > 0 ? Array(30).fill(mark) : [];
-}
-
-function equityOf(account, positions) {
-  const equity = Number(account?.equity ?? 0);
-  if (equity > 0) return equity;
-  let total = Number(account?.cash ?? account?.balance ?? 0);
-  for (const p of positions) {
-    total += Number(p.qty ?? 0) * Number(p.mark_price ?? p.markPrice ?? p.avg_price ?? 0);
+  if (!res.ok) {
+    throw new Error(`${options.method || "GET"} ${path} HTTP ${res.status}: ${text.slice(0, 300)}`);
   }
-  return total;
+  return text ? JSON.parse(text) : {};
 }
 
-async function placeOrder(state, order) {
-  state.seq += 1;
-  saveState(state); // persist the counter before POST: ids are never reused
+function asArray(data, key) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.[key])) return data[key];
+  return [];
+}
+
+function positionQty(p) {
+  return Number(p.qty ?? p.quantity ?? p.shares ?? 0) || 0;
+}
+function positionPrice(p) {
+  return Number(p.mark_price ?? p.current_price ?? p.price ?? p.avg_entry_price ?? 0) || 0;
+}
+
+// 1-minute closes from Yahoo Finance; on any failure fall back to a flat
+// series at the position mark price (signal 0, SPY floor only — safe).
+async function fetchCloses(symbol, fallbackPrice) {
+  try {
+    const url =
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}` +
+      `?interval=1m&range=1d`;
+    const res = await fetch(url, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`yahoo HTTP ${res.status}`);
+    const data = await res.json();
+    const closes =
+      data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
+    const clean = closes.filter((v) => typeof v === "number" && v > 0);
+    if (clean.length >= 2) return clean;
+    throw new Error("yahoo returned no closes");
+  } catch (err) {
+    log(`closes ${symbol}: ${String(err.message).slice(0, 160)}; using flat fallback`);
+    return fallbackPrice > 0 ? Array(30).fill(fallbackPrice) : [];
+  }
+}
+
+// Place one tagged market order. The sequence number is incremented and
+// persisted BEFORE the POST, so a crash can never reuse a client_order_id.
+// Returns true when the order filled (counts toward the 10-fill gate).
+async function placeOrder(state, { symbol, side, notional, qty }) {
   const body = {
-    client_order_id: `mf1.${COMMIT8}.${state.seq}`,
     asset_class: "stock",
     type: "market",
     time_in_force: "day",
-    ...order,
+    symbol,
+    side,
   };
-  if (DRY) {
-    console.log(`[dry-run] would POST ${JSON.stringify(body)}`);
-    return { dry: true, filled: false };
-  }
-  const resp = await api("/v1/orders", { method: "POST", body: JSON.stringify(body) });
-  const ord = resp?.order ?? resp;
-  const filled = Number(ord?.filled_qty ?? 0) > 0 || ord?.status === "filled";
-  if (filled) {
-    state.fills += 1;
-    saveState(state);
-  }
-  console.log(
-    `order ${body.client_order_id} ${order.side} ${order.symbol} ` +
-    `status=${ord?.status ?? "?"} filled_qty=${ord?.filled_qty ?? "?"}`,
-  );
-  return { resp, filled };
-}
+  if (side === "buy") body.notional = Math.round(notional * 100) / 100;
+  else body.qty = qty;
 
-async function positionsBySymbol() {
-  const doc = await api("/v1/positions");
-  const list = Array.isArray(doc) ? doc : (doc.positions ?? doc.items ?? []);
-  return new Map(list.map((p) => [String(p.symbol), p]));
+  if (dryRun) {
+    log(`DRY order ${side} ${symbol} ${JSON.stringify(body)}`);
+    return false;
+  }
+  state.seq += 1;
+  body.client_order_id = `mf1.${commit8}.${state.seq}`;
+  saveState(state);
+  const data = await api("/v1/orders", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  const order = data.order ?? data;
+  const filledQty = Number(order.filled_qty ?? 0) || 0;
+  const status = String(order.status ?? "");
+  const filled = filledQty > 0 || status === "filled" || status === "partially_filled";
+  if (filled) state.fills += 1;
+  saveState(state);
+  log(
+    `order ${body.client_order_id} ${side} ${symbol} ` +
+      `${side === "buy" ? `$${body.notional}` : `${qty} sh`} status=${status || "?"} filled=${filled}`,
+  );
+  return { filled, filledQty, order };
 }
 
 async function cycle(state) {
-  const phase = sessionPhase(Date.now());
-  if (phase === "closed" && !DRY) {
-    console.log(`cycle: NYSE session closed (${new Date().toISOString()}), no orders`);
+  const now = Date.now();
+  const phase = sessionPhase(now);
+  if (phase === "closed" && !dryRun) {
+    log("session closed, skipping cycle");
     return;
   }
-  const account = await api("/v1/account");
-  const bySymbol = await positionsBySymbol();
-  const equity = equityOf(account, [...bySymbol.values()]);
-  if (!(equity > 0)) {
-    console.log("cycle: equity unavailable, skipping");
-    return;
-  }
-  state.peakEquity = Math.max(state.peakEquity || 0, equity);
-  const dayKey = new Date().toISOString().slice(0, 10);
+
+  const accountData = await api("/v1/account");
+  const account = accountData.account ?? accountData;
+  const positions = asArray(await api("/v1/positions"), "positions")
+    .filter((p) => !p.asset_class || p.asset_class === "stock");
+  const bySymbol = new Map(positions.map((p) => [p.symbol, p]));
+
+  const positionsValue = positions.reduce(
+    (acc, p) => acc + positionQty(p) * positionPrice(p),
+    0,
+  );
+  const equity =
+    Number(account.equity) ||
+    (Number(account.cash) || 0) + positionsValue;
+  if (!(equity > 0)) throw new Error("could not determine positive equity");
+
+  // New UTC day: reset the daily fill count, peak, and session baseline.
+  // The order sequence never resets, keeping every tag unique.
+  const dayKey = new Date(now).toISOString().slice(0, 10);
   if (state.dayKey !== dayKey) {
     state.dayKey = dayKey;
+    state.fills = 0;
+    state.peakEquity = equity;
     state.dayStartEquity = equity;
   }
+  if (equity > state.peakEquity) state.peakEquity = equity;
   saveState(state);
 
-  const closes = {};
-  for (const symbol of SYMBOLS) closes[symbol] = await closesFor(symbol, bySymbol.get(symbol));
+  const closesBySymbol = new Map();
+  const priceBySymbol = new Map();
+  for (const sym of SYMBOLS) {
+    const mark = bySymbol.has(sym) ? positionPrice(bySymbol.get(sym)) : 0;
+    const closes = await fetchCloses(sym, mark);
+    closesBySymbol.set(sym, closes);
+    priceBySymbol.set(sym, closes.length ? closes[closes.length - 1] : mark);
+  }
 
   const scale = phase === "flatten" ? 0 : drawdownScale(state.peakEquity, equity);
-  const targets = targetWeights(closes, scale);
-  console.log(
-    `cycle phase=${phase} equity=${equity.toFixed(2)} peak=${state.peakEquity.toFixed(2)} ` +
-    `fills=${state.fills} scale=${scale} targets=` +
-    SYMBOLS.map((s) => `${s}:${((targets.get(s) ?? 0) * 100).toFixed(1)}%`).join(" "),
-  );
+  const targets = targetWeights(closesBySymbol, scale);
+  let orders = 0;
 
-  for (const symbol of SYMBOLS) {
-    const position = bySymbol.get(symbol);
-    const price = closes[symbol]?.at(-1) || Number(position?.mark_price ?? 0);
-    if (!(price > 0)) continue;
-    const qty = Number(position?.qty ?? 0);
-    // Flattening sells the whole position regardless of the band.
-    const delta = phase === "flatten"
-      ? -qty * price
-      : rebalanceDeltaUsd(targets.get(symbol) ?? 0, equity, qty, price);
-    if (delta > 0) {
-      await placeOrder(state, { symbol, side: "buy", notional: delta.toFixed(2) });
-    } else if (delta < 0 && qty > 0) {
-      const sellQty = Math.min(qty, Math.abs(delta) / price);
-      if (sellQty > 0) {
-        await placeOrder(state, { symbol, side: "sell", qty: sellQty.toFixed(6) });
+  if (phase === "flatten") {
+    // Sell whole positions; hold nothing overnight.
+    for (const p of positions) {
+      const qty = positionQty(p);
+      if (qty > 0) {
+        await placeOrder(state, { symbol: p.symbol, side: "sell", qty });
+        orders += 1;
+      }
+    }
+  } else {
+    for (const sym of SYMBOLS) {
+      const price = priceBySymbol.get(sym);
+      const held = bySymbol.has(sym) ? positionQty(bySymbol.get(sym)) : 0;
+      const delta = rebalanceDeltaUsd(targets.get(sym) ?? 0, equity, held, price);
+      if (delta > 0) {
+        await placeOrder(state, { symbol: sym, side: "buy", notional: delta });
+        orders += 1;
+      } else if (delta < 0 && held > 0 && price > 0) {
+        const qty = Math.min(held, Math.abs(delta) / price);
+        await placeOrder(state, { symbol: sym, side: "sell", qty });
+        orders += 1;
       }
     }
   }
 
-  // Fill keeper: the >=10 window-fills gate must clear before the close.
-  // Small SPY round-trips late in the session, only while fills are short.
+  // Fill-keeper: late in the session, if the 10-fill gate is not met yet,
+  // run tiny SPY round-trips (each pair ends flat, risk is negligible).
   const pairs = fillKeeperPairs(state.fills, phase);
-  for (let i = 0; i < pairs; i++) {
+  if (pairs > 0 && (phase === "late" || phase === "flatten")) {
     const notional = Math.max(25, 0.005 * equity);
-    console.log(`fill-keeper pair ${i + 1}/${pairs}: fills=${state.fills} notional=${notional.toFixed(2)}`);
-    const buy = await placeOrder(state, { symbol: "SPY", side: "buy", notional: notional.toFixed(2) });
-    if (!buy.filled && !DRY) break;
-    const after = await positionsBySymbol().catch(() => bySymbol);
-    const held = Number(after.get("SPY")?.qty ?? 0);
-    const price = closes.SPY?.at(-1) || Number(after.get("SPY")?.mark_price ?? 0);
-    if (held > 0 && price > 0) {
-      const sellQty = Math.min(held, notional / price);
-      await placeOrder(state, { symbol: "SPY", side: "sell", qty: sellQty.toFixed(6) });
+    const spyPrice = priceBySymbol.get("SPY") || 0;
+    for (let i = 0; i < pairs && state.fills < MIN_FILLS; i++) {
+      const buy = await placeOrder(state, { symbol: "SPY", side: "buy", notional });
+      orders += 1;
+      if (dryRun) break;
+      const qty =
+        buy && buy.filledQty > 0
+          ? buy.filledQty
+          : spyPrice > 0
+            ? notional / spyPrice
+            : 0;
+      if (qty > 0) {
+        await placeOrder(state, { symbol: "SPY", side: "sell", qty });
+        orders += 1;
+      }
     }
   }
 
-  if (state.dayStartEquity > 0) {
-    const dayReturn = equity / state.dayStartEquity - 1;
-    console.log(
-      `session return=${(dayReturn * 100).toFixed(3)}% ` +
-      `mppm10-est=${mppmGamma10([dayReturn]).toFixed(3)} fills=${state.fills}`,
-    );
-  }
-  saveState(state);
+  const sessionReturn =
+    state.dayStartEquity > 0 ? equity / state.dayStartEquity - 1 : 0;
+  const gross = [...targets.values()].reduce((a, b) => a + b, 0);
+  log(
+    `cycle phase=${phase} equity=$${equity.toFixed(2)} scale=${scale.toFixed(3)} ` +
+      `grossTarget=${(gross * 100).toFixed(1)}% orders=${orders} fills=${state.fills} ` +
+      `seq=${state.seq} sessionReturn=${(sessionReturn * 100).toFixed(3)}% ` +
+      `mppmEst=${mppmGamma10([sessionReturn]).toFixed(2)}${dryRun ? " DRY_RUN" : ""}`,
+  );
 }
 
 async function main() {
-  if (!KEY) {
-    console.error("CT_API_KEY missing");
-    process.exit(1);
-  }
-  if (!/^[0-9a-f]{8}$/.test(COMMIT8)) {
-    console.error("RACE_COMMIT8 must be the first 8 hex chars of the submitted commit");
-    process.exit(1);
+  if (!apiKey) throw new Error("missing required env CT_API_KEY");
+  if (!commit8 || !/^[0-9a-f]{8}$/.test(commit8)) {
+    throw new Error("RACE_COMMIT8 must match /^[0-9a-f]{8}$/");
   }
   const state = loadState();
-  console.log(`Garuda Equity Desk bot start symbols=${SYMBOLS.join(",")} once=${ONCE} dry=${DRY}`);
-  do {
+  log(
+    `garuda-equity-desk starting commit8=${commit8} once=${once} dry=${dryRun} ` +
+      `poll=${pollSec}s state=${stateFile}`,
+  );
+  for (;;) {
     try {
       await cycle(state);
     } catch (err) {
-      console.error(`cycle error: ${String(err).slice(0, 400)}`);
+      log(`cycle error: ${String(err.message || err).slice(0, 300)}`);
     }
-    if (ONCE) break;
-    await new Promise((resolve) => setTimeout(resolve, POLL_SEC * 1000));
-  } while (true);
+    if (once) break;
+    await new Promise((resolve) => setTimeout(resolve, pollSec * 1000));
+  }
 }
 
-main();
+const invokedDirectly =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(`bot failed: ${String(err.message || err).slice(0, 300)}`);
+    process.exit(1);
+  });
+}
